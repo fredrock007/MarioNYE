@@ -1,0 +1,660 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Neon Platformer (Atari-ish)</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at 30% 20%, #1b2b5b, #0a0a10 60%, #000);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      overflow: hidden;
+    }
+    .wrap {
+      display: grid;
+      place-items: center;
+      height: 100vh;
+      padding: 16px;
+      gap: 10px;
+    }
+    canvas {
+      width: min(960px, 96vw);
+      height: auto;
+      image-rendering: pixelated;
+      border-radius: 18px;
+      box-shadow: 0 18px 60px rgba(0,0,0,.55);
+      border: 2px solid rgba(255,255,255,.08);
+      background: linear-gradient(180deg, rgba(30,90,255,.08), rgba(255,0,120,.06));
+    }
+    .hud {
+      width: min(960px, 96vw);
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 10px;
+      align-items: center;
+      color: rgba(255,255,255,.92);
+      font-size: 12px;
+    }
+    .pill {
+      background: rgba(255,255,255,.06);
+      border: 1px solid rgba(255,255,255,.08);
+      border-radius: 999px;
+      padding: 8px 10px;
+      display: inline-flex;
+      gap: 10px;
+      align-items: center;
+      backdrop-filter: blur(6px);
+    }
+    .kbd { padding: 2px 6px; border-radius: 6px; background: rgba(255,255,255,.09); border: 1px solid rgba(255,255,255,.10); }
+    .cmdbar {
+      width: min(960px, 96vw);
+      display: none;
+      gap: 10px;
+      align-items: center;
+    }
+    .cmdbar.show { display: grid; grid-template-columns: auto 1fr; }
+    .cmdbar .prompt {
+      color: rgba(255,255,255,.85);
+      background: rgba(0,0,0,.35);
+      border: 1px solid rgba(255,255,255,.08);
+      padding: 10px 12px;
+      border-radius: 12px;
+    }
+    .cmdbar input {
+      width: 100%;
+      color: rgba(255,255,255,.95);
+      background: rgba(0,0,0,.35);
+      border: 1px solid rgba(255,255,255,.08);
+      padding: 10px 12px;
+      border-radius: 12px;
+      outline: none;
+    }
+    .tip {
+      opacity: .85;
+      line-height: 1.35;
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hud">
+    <div class="pill tip" id="tip">
+      <span>Controls:</span>
+      <span class="kbd">←</span><span class="kbd">→</span> move
+      <span class="kbd">Space</span> jump
+      <span class="kbd">R</span> restart
+      <span class="kbd">/</span> command
+    </div>
+    <div class="pill" id="stats">…</div>
+  </div>
+
+  <canvas id="c" width="320" height="180"></canvas>
+
+  <div class="cmdbar" id="cmdbar">
+    <div class="prompt">COMMAND:</div>
+    <input id="cmd" autocomplete="off" spellcheck="false" placeholder='Try: help | god | speed 1.3 | level 2 | reset' />
+  </div>
+</div>
+
+<script>
+(() => {
+  // ====== Tiny Atari-ish platformer ======
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+  const statsEl = document.getElementById("stats");
+  const tipEl = document.getElementById("tip");
+  const cmdbar = document.getElementById("cmdbar");
+  const cmdInput = document.getElementById("cmd");
+
+  const W = canvas.width, H = canvas.height;
+  const TILE = 10; // chunky pixels
+  const GRAVITY = 0.45;
+  const MAX_FALL = 6.8;
+
+  const keys = new Set();
+  let last = performance.now();
+  let acc = 0;
+  const STEP = 1000 / 60;
+
+  const rnd = (a,b)=> a + Math.random()*(b-a);
+  const clamp = (v,a,b)=> Math.max(a, Math.min(b, v));
+  const rectsOverlap = (a,b)=> a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y;
+
+  // Palette (bright neon)
+  const PAL = {
+    bg1: "#0b0b12",
+    neonA: "#22d3ee",
+    neonB: "#fb7185",
+    neonC: "#a78bfa",
+    neonD: "#34d399",
+    white: "#eaeaf6",
+    dim: "rgba(255,255,255,.12)",
+    warn: "#fbbf24",
+    danger: "#fb7185",
+  };
+
+  // ===== Levels =====
+  // Legend: # solid, . empty, o coin, x spike, = moving platform, E enemy, G goal
+  const LEVELS = [
+`................................
+................................
+................................
+..............o.................
+.............###................
+......................o.........
+..........o...........#.........
+.........###....................
+..................E.............
+.....o....................o.....
+....###..............#####......
+..................o.............
+...............#######.....G....
+################################
+################################`,
+`................................
+................................
+...............o................
+..............###...............
+.....................o..........
+.....o.................E........
+....###..............#####......
+..................o.............
+.............#######............
+........o.......................
+.......###..............o.......
+.....................#####......
+....E...........o...........G...
+################################
+################################`,
+`................................
+................................
+........o.......................
+.......###...........o..........
+....................###.........
+....o...........................
+...###...........E..............
+....................o...........
+..............#######...........
+..E..........................G..
+..................o.............
+...............#####............
+.....o..........................
+################################
+################################`
+  ];
+
+  // Convert level string to world objects
+  function parseLevel(idx) {
+    const raw = LEVELS[idx % LEVELS.length].trim().split("\n");
+    const rows = raw.length;
+    const cols = raw[0].length;
+
+    const solids = [];
+    const coins = [];
+    const spikes = [];
+    const movers = [];
+    const enemies = [];
+    let goal = null;
+
+    const worldW = cols * TILE;
+    const worldH = rows * TILE;
+
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const ch = raw[r][c];
+        const x = c*TILE, y = r*TILE;
+
+        if (ch === "#") solids.push({x,y,w:TILE,h:TILE});
+        if (ch === "o") coins.push({x:x+3,y:y+3,w:4,h:4, taken:false, t:rnd(0,Math.PI*2)});
+        if (ch === "x") spikes.push({x,y,w:TILE,h:TILE});
+        if (ch === "=") movers.push({x,y,w:TILE*3,h:TILE, phase:rnd(0,Math.PI*2)});
+        if (ch === "E") enemies.push({x,y,w:TILE,h:TILE, vx: (Math.random()<.5?-1:1)*1.0, alive:true});
+        if (ch === "G") goal = {x,y,w:TILE,h:TILE*2};
+      }
+    }
+
+    // Add a couple of movers for spice if none
+    if (movers.length === 0) {
+      movers.push({x:TILE*10, y:TILE*8, w:TILE*4, h:TILE, phase:0});
+      movers.push({x:TILE*20, y:TILE*6, w:TILE*4, h:TILE, phase:1.6});
+    }
+
+    return { idx, rows, cols, worldW, worldH, solids, coins, spikes, movers, enemies, goal };
+  }
+
+  // ===== Player =====
+  function makePlayer() {
+    return {
+      x: 2*TILE,
+      y: 2*TILE,
+      w: TILE,
+      h: TILE*2,
+      vx: 0,
+      vy: 0,
+      onGround: false,
+      facing: 1,
+      alive: true,
+      win: false,
+      score: 0,
+      lives: 3,
+      invuln: 0,
+      god: false,
+      speedMul: 1
+    };
+  }
+
+  let level = parseLevel(0);
+  let player = makePlayer();
+
+  // Camera (simple follow)
+  const cam = { x:0, y:0 };
+
+  function resetLevel(toIdx = level.idx) {
+    level = parseLevel(toIdx);
+    player.x = 2*TILE;
+    player.y = 2*TILE;
+    player.vx = 0;
+    player.vy = 0;
+    player.onGround = false;
+    player.alive = true;
+    player.win = false;
+  }
+
+  // ===== Command system ("/") =====
+  let cmdMode = false;
+
+  function toggleCmd(on) {
+    cmdMode = on ?? !cmdMode;
+    cmdbar.classList.toggle("show", cmdMode);
+    if (cmdMode) {
+      cmdInput.value = "";
+      cmdInput.focus();
+    } else {
+      cmdInput.blur();
+    }
+  }
+
+  function runCommand(line) {
+    const parts = line.trim().split(/\s+/);
+    const cmd = (parts[0] || "").toLowerCase();
+    const arg = parts[1];
+
+    const say = (msg) => {
+      tipEl.textContent = msg;
+      setTimeout(() => {
+        tipEl.innerHTML = `<span>Controls:</span>
+          <span class="kbd">←</span><span class="kbd">→</span> move
+          <span class="kbd">Space</span> jump
+          <span class="kbd">R</span> restart
+          <span class="kbd">/</span> command`;
+      }, 2600);
+    };
+
+    if (!cmd) return;
+
+    if (cmd === "help") {
+      say("Commands: help | god | ungod | speed <0.5-2.0> | level <n> | reset");
+      return;
+    }
+    if (cmd === "god") { player.god = true; say("GOD MODE: ON"); return; }
+    if (cmd === "ungod") { player.god = false; say("GOD MODE: OFF"); return; }
+    if (cmd === "speed") {
+      const v = clamp(parseFloat(arg ?? "1") || 1, 0.5, 2.0);
+      player.speedMul = v;
+      say(`SPEED set to ${v.toFixed(1)}x`);
+      return;
+    }
+    if (cmd === "level") {
+      const n = Math.max(1, parseInt(arg ?? "1", 10) || 1) - 1;
+      resetLevel(n);
+      say(`Loading LEVEL ${n+1}`);
+      return;
+    }
+    if (cmd === "reset") { resetLevel(level.idx); say("Level reset."); return; }
+
+    say(`Unknown command: ${cmd}. Type "help".`);
+  }
+
+  cmdInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { toggleCmd(false); return; }
+    if (e.key === "Enter") {
+      runCommand(cmdInput.value);
+      toggleCmd(false);
+    }
+    e.stopPropagation();
+  });
+
+  // ===== Input =====
+  window.addEventListener("keydown", (e) => {
+    if (cmdMode) return;
+
+    if (e.key === "/") { e.preventDefault(); toggleCmd(true); return; }
+    keys.add(e.key);
+
+    if (e.key.toLowerCase() === "r") {
+      if (!player.alive || player.win) {
+        resetLevel(level.idx);
+      }
+    }
+  });
+  window.addEventListener("keyup", (e) => keys.delete(e.key));
+
+  // ===== Physics helpers =====
+  function moveAndCollide(entity, dx, dy, solids) {
+    // axis-separated collision
+    entity.x += dx;
+    for (const s of solids) {
+      if (rectsOverlap(entity, s)) {
+        if (dx > 0) entity.x = s.x - entity.w;
+        else if (dx < 0) entity.x = s.x + s.w;
+        entity.vx = 0;
+      }
+    }
+    entity.y += dy;
+    entity.onGround = false;
+    for (const s of solids) {
+      if (rectsOverlap(entity, s)) {
+        if (dy > 0) {
+          entity.y = s.y - entity.h;
+          entity.vy = 0;
+          entity.onGround = true;
+        } else if (dy < 0) {
+          entity.y = s.y + s.h;
+          entity.vy = 0;
+        }
+      }
+    }
+  }
+
+  // ===== Update =====
+  function update(dt) {
+    // Movers oscillate
+    for (const m of level.movers) {
+      m.phase += dt*0.0015;
+      const oldX = m.x;
+      m.x = (Math.sin(m.phase)*0.5+0.5) * (level.worldW - m.w - TILE*2) + TILE;
+      m.dx = m.x - oldX;
+    }
+
+    // Player controls
+    const left = keys.has("ArrowLeft") || keys.has("a");
+    const right = keys.has("ArrowRight") || keys.has("d");
+    const jump = keys.has(" ") || keys.has("ArrowUp") || keys.has("w");
+
+    const accel = 0.55 * player.speedMul;
+    const maxV = 2.2 * player.speedMul;
+
+    if (player.alive && !player.win) {
+      if (left) { player.vx = clamp(player.vx - accel, -maxV, maxV); player.facing = -1; }
+      if (right){ player.vx = clamp(player.vx + accel, -maxV, maxV); player.facing = 1; }
+      if (!left && !right) player.vx *= 0.78;
+
+      // Jump (coyote-ish)
+      if (jump && player.onGround) {
+        player.vy = -6.8;
+      }
+    } else {
+      player.vx *= 0.9;
+    }
+
+    // Gravity
+    player.vy = clamp(player.vy + GRAVITY, -50, MAX_FALL);
+
+    // Collide against solids + movers treated as solids
+    const allSolids = level.solids.concat(level.movers);
+
+    // Before moving, if on mover, carry
+    let riding = null;
+    for (const m of level.movers) {
+      const feet = {x:player.x, y:player.y+player.h, w:player.w, h:1};
+      const top = {x:m.x, y:m.y, w:m.w, h:1};
+      if (rectsOverlap(feet, top) && player.vy >= 0) { riding = m; break; }
+    }
+    if (riding) player.x += riding.dx || 0;
+
+    moveAndCollide(player, player.vx, player.vy, allSolids);
+
+    // World bounds
+    player.x = clamp(player.x, 0, level.worldW - player.w);
+    if (player.y > level.worldH + 40) {
+      if (!player.god) killPlayer("Fell.");
+      else player.y = 0;
+    }
+
+    // Coins
+    for (const c of level.coins) {
+      c.t += dt*0.006;
+      const bob = Math.sin(c.t)*0.7;
+      const hitbox = {x:c.x, y:c.y+bob, w:c.w, h:c.h};
+      if (!c.taken && rectsOverlap(player, hitbox)) {
+        c.taken = true;
+        player.score += 10;
+      }
+    }
+
+    // Enemies (simple patrollers)
+    for (const e of level.enemies) {
+      if (!e.alive) continue;
+      e.vy = clamp((e.vy||0) + GRAVITY, -50, MAX_FALL);
+      moveAndCollide(e, e.vx, e.vy, allSolids);
+      // turn around if hits wall or edge
+      if (e.vx === 0) e.vx = (Math.random()<.5?-1:1)*1.0;
+      // edge check
+      const aheadX = e.x + (e.vx>0 ? e.w+1 : -1);
+      const foot = {x:aheadX, y:e.y+e.h+1, w:1, h:1};
+      let supported = false;
+      for (const s of allSolids) if (rectsOverlap(foot, s)) { supported = true; break; }
+      if (!supported) e.vx *= -1;
+
+      // player interaction
+      if (player.alive && !player.win && rectsOverlap(player, e)) {
+        const playerFeet = player.y + player.h;
+        const enemyTop = e.y + 2;
+        const stomping = player.vy > 0 && playerFeet <= enemyTop + 6;
+        if (stomping) {
+          e.alive = false;
+          player.vy = -4.8;
+          player.score += 25;
+        } else {
+          if (!player.god && player.invuln <= 0) hitPlayer();
+        }
+      }
+    }
+
+    // Goal
+    if (level.goal && player.alive && rectsOverlap(player, level.goal)) {
+      player.win = true;
+    }
+
+    // Invuln timer
+    player.invuln = Math.max(0, player.invuln - dt);
+
+    // If win, auto-advance after a moment
+    if (player.win) {
+      winTimer += dt;
+      if (winTimer > 900) {
+        resetLevel(level.idx + 1);
+        winTimer = 0;
+      }
+    } else {
+      winTimer = 0;
+    }
+
+    // Camera follow
+    cam.x = clamp(player.x - W/2 + player.w/2, 0, Math.max(0, level.worldW - W));
+    cam.y = clamp(player.y - H/2 + player.h/2, 0, Math.max(0, level.worldH - H));
+  }
+
+  function hitPlayer() {
+    player.lives -= 1;
+    player.invuln = 1200;
+    if (player.lives <= 0) {
+      killPlayer("Game over.");
+    } else {
+      // knockback
+      player.vx = -player.facing * 2.2;
+      player.vy = -4.2;
+    }
+  }
+
+  function killPlayer(reason) {
+    player.alive = false;
+    tipEl.textContent = `${reason} Press R to restart.`;
+  }
+
+  let winTimer = 0;
+
+  // ===== Render =====
+  function draw() {
+    // background stars
+    ctx.fillStyle = PAL.bg1;
+    ctx.fillRect(0,0,W,H);
+
+    // neon gradient haze
+    const g = ctx.createLinearGradient(0,0,W,H);
+    g.addColorStop(0, "rgba(34,211,238,.10)");
+    g.addColorStop(0.6, "rgba(251,113,133,.06)");
+    g.addColorStop(1, "rgba(167,139,250,.08)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,W,H);
+
+    // parallax city blocks
+    const px = cam.x*0.3;
+    for (let i=0;i<40;i++){
+      const x = (i*24 - (px%24))|0;
+      const h = 12 + (i*7 % 32);
+      ctx.fillStyle = "rgba(255,255,255,.06)";
+      ctx.fillRect(x, H-h, 18, h);
+    }
+
+    ctx.save();
+    ctx.translate(-cam.x, -cam.y);
+
+    // solids
+    for (const s of level.solids) {
+      drawBlock(s.x,s.y,TILE,TILE, PAL.neonC);
+    }
+
+    // movers
+    for (const m of level.movers) {
+      drawBlock(m.x,m.y,m.w,m.h, PAL.neonA);
+      // glow stripe
+      ctx.fillStyle = "rgba(255,255,255,.12)";
+      ctx.fillRect(m.x, m.y+2, m.w, 2);
+    }
+
+    // goal
+    if (level.goal) {
+      const g = level.goal;
+      // portal
+      ctx.fillStyle = "rgba(34,211,238,.25)";
+      ctx.fillRect(g.x, g.y, g.w, g.h);
+      ctx.strokeStyle = PAL.neonA;
+      ctx.strokeRect(g.x+1, g.y+1, g.w-2, g.h-2);
+      // shimmer
+      ctx.fillStyle = "rgba(251,113,133,.18)";
+      ctx.fillRect(g.x+2, g.y+3, g.w-4, 2);
+    }
+
+    // coins
+    for (const c of level.coins) {
+      if (c.taken) continue;
+      const bob = Math.sin(c.t)*0.7;
+      ctx.fillStyle = PAL.warn;
+      ctx.fillRect(c.x, c.y+bob, c.w, c.h);
+      ctx.fillStyle = "rgba(0,0,0,.25)";
+      ctx.fillRect(c.x+1, c.y+bob+1, c.w-2, c.h-2);
+    }
+
+    // enemies
+    for (const e of level.enemies) {
+      if (!e.alive) continue;
+      drawEnemy(e);
+    }
+
+    // player
+    drawPlayer(player);
+
+    ctx.restore();
+
+    // screen vignette
+    ctx.fillStyle = "rgba(0,0,0,.25)";
+    ctx.fillRect(0,0,W,2);
+    ctx.fillRect(0,H-2,W,2);
+
+    // UI
+    const remainingCoins = level.coins.filter(c=>!c.taken).length;
+    statsEl.textContent =
+      `Level ${level.idx+1} | Score ${player.score} | Lives ${player.lives} | Coins ${remainingCoins} ${player.god ? "| GOD" : ""} ${player.win ? "| WIN!" : ""}`;
+  }
+
+  function drawBlock(x,y,w,h, color) {
+    ctx.fillStyle = color;
+    ctx.fillRect(x,y,w,h);
+    // inner cut
+    ctx.fillStyle = "rgba(0,0,0,.22)";
+    ctx.fillRect(x+1,y+1,w-2,h-2);
+    // highlight
+    ctx.fillStyle = "rgba(255,255,255,.18)";
+    ctx.fillRect(x+1,y+1,w-2,1);
+  }
+
+  function drawPlayer(p) {
+    const blink = (p.invuln > 0) && (Math.floor(p.invuln/90)%2===0);
+    if (!p.alive && (Math.floor(performance.now()/120)%2===0)) return;
+    if (blink) return;
+
+    // body
+    ctx.fillStyle = PAL.neonD;
+    ctx.fillRect(p.x, p.y, p.w, p.h);
+    ctx.fillStyle = "rgba(0,0,0,.28)";
+    ctx.fillRect(p.x+1, p.y+1, p.w-2, p.h-2);
+
+    // visor
+    ctx.fillStyle = PAL.neonA;
+    ctx.fillRect(p.x+2, p.y+4, p.w-4, 3);
+
+    // feet direction
+    ctx.fillStyle = PAL.neonB;
+    if (p.facing > 0) ctx.fillRect(p.x+p.w-3, p.y+p.h-3, 2, 2);
+    else ctx.fillRect(p.x+1, p.y+p.h-3, 2, 2);
+  }
+
+  function drawEnemy(e) {
+    ctx.fillStyle = PAL.danger;
+    ctx.fillRect(e.x, e.y, e.w, e.h);
+    ctx.fillStyle = "rgba(0,0,0,.3)";
+    ctx.fillRect(e.x+1, e.y+1, e.w-2, e.h-2);
+    // eyes
+    ctx.fillStyle = PAL.white;
+    ctx.fillRect(e.x+2, e.y+3, 2, 2);
+    ctx.fillRect(e.x+e.w-4, e.y+3, 2, 2);
+  }
+
+  // ===== Main loop =====
+  function frame(now) {
+    const dt = now - last;
+    last = now;
+    acc += dt;
+    while (acc >= STEP) {
+      update(STEP);
+      acc -= STEP;
+    }
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  // Start message
+  tipEl.innerHTML = `<span>Controls:</span>
+    <span class="kbd">←</span><span class="kbd">→</span> move
+    <span class="kbd">Space</span> jump
+    <span class="kbd">R</span> restart
+    <span class="kbd">/</span> command`;
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
